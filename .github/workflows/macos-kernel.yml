@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tb710fu-macos-cloud
+  group: tb710fu-macos-cloud-bottle
   cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
@@ -74,7 +74,22 @@ jobs:
           llvm20="$(brew --prefix llvm@20)"
           "$llvm20/bin/llvm-objcopy" --version
           test -x "$llvm20/bin/llvm-nm"
-          brew install --force-bottle lld@20
+          brew fetch --force-bottle lld@20
+          bottle="$(brew --cache --force-bottle lld@20)"
+          test -s "$bottle"
+          lld20="$(brew --prefix lld@20)"
+          if [ ! -x "$lld20/bin/ld.lld" ]; then
+            mkdir -p "$lld20"
+            tar -xzf "$bottle" --strip-components=2 -C "$lld20"
+            exe="$lld20/bin/lld"
+            chmod u+w "$exe"
+            for lib in $(otool -L "$exe" | awk '/@@HOMEBREW_/ {print $1}'); do
+              dest="$(echo "$lib" | sed "s|@@HOMEBREW_PREFIX@@|$(brew --prefix)|g;s|@@HOMEBREW_CELLAR@@|$(brew --cellar)|g")"
+              test -f "$dest"
+              install_name_tool -change "$lib" "$dest" "$exe"
+            done
+          fi
+          "$lld20/bin/ld.lld" --version
           brew install mtools dtc
           for tool in llvm lld; do
             prefix="$(brew --prefix "$tool@20")"
