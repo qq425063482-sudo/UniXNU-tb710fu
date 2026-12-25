@@ -70,7 +70,19 @@ jobs:
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          llvm20="$(brew --prefix llvm@20)"
+          "$llvm20/bin/llvm-objcopy" --version
+          test -x "$llvm20/bin/llvm-nm"
+          brew install --force-bottle lld@20
+          brew install mtools dtc
+          for tool in llvm lld; do
+            prefix="$(brew --prefix "$tool@20")"
+            target="$(brew --prefix "$tool")"
+            if [ ! -e "$target" ]; then ln -s "$prefix" "$target"; fi
+            echo "$prefix/bin" >> "$GITHUB_PATH"
+          done
+          "$(brew --prefix lld@20)/bin/ld.lld" --version
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
