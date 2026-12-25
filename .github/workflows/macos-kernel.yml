@@ -89,7 +89,18 @@ jobs:
               install_name_tool -change "$lib" "$dest" "$exe"
             done
           fi
-          "$lld20/bin/ld.lld" --version
+          otool -L "$lld20/bin/lld" "$lld20/lib/liblldELF.dylib"
+          if ! "$lld20/bin/ld.lld" --version; then
+            libllvm="$(find -L "$llvm20/lib" -maxdepth 1 -name 'libLLVM*.dylib' | head -1)"
+            test -f "$libllvm"
+            echo "$libllvm"
+            nm -gU "$libllvm" | grep LLVMInitializeAArch64AsmParser
+            test -L "$lld20/bin/ld.lld"
+            unlink "$lld20/bin/ld.lld"
+            printf '%s\n' '#!/bin/bash' "export DYLD_INSERT_LIBRARIES=\"$libllvm\"" "exec \"$lld20/bin/lld\" -flavor gnu \"\$@\"" > "$lld20/bin/ld.lld"
+            chmod +x "$lld20/bin/ld.lld"
+            "$lld20/bin/ld.lld" --version
+          fi
           brew install mtools dtc
           for tool in llvm lld; do
             prefix="$(brew --prefix "$tool@20")"
