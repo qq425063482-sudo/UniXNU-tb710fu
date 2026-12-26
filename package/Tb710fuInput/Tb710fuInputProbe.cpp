@@ -132,6 +132,7 @@ inline void wr32(const Region &region, uint32_t offset, uint32_t value)
 }
 
 #include "Tb710fuPogo.h"
+#include "PogoMT.h"
 
 /* ---- state ---- */
 
@@ -313,6 +314,9 @@ volatile int32_t gPenEnabled = 1;
 volatile uint32_t gPenDirty = 0u;
 volatile int32_t gPenLastCmdRc = -1;
 volatile uint32_t gPenFrames = 0u;
+static unsigned pogoMode; // 0 mouse, 1 mouse + aggregate diagnostics, 2 native HID
+static PogoFrame pogoLast;
+static unsigned pogoPeak;
 volatile int32_t gPogoEnabled = 1;
 struct tb710fu_pogo_state gPogoState;
 
@@ -752,8 +756,8 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
         descriptor = tb710fu_hid_pen_descriptor;
         length = tb710fu_hid_pen_descriptor_bytes;
     } else if ((const void *)self == (const void *)gPogoMouseDevice) {
-        descriptor = tb710fu_hid_pogo_mouse_descriptor;
-        length = tb710fu_hid_pogo_mouse_descriptor_bytes;
+        descriptor = pogoMode == 2 ? pogoMtDescriptor : tb710fu_hid_pogo_mouse_descriptor;
+        length = pogoMode == 2 ? sizeof(pogoMtDescriptor) : tb710fu_hid_pogo_mouse_descriptor_bytes;
     } else if ((const void *)self == (const void *)gTrackpadDevice) {
         descriptor = kRelTrackpadDescriptor;
         length = (unsigned)sizeof(kRelTrackpadDescriptor);
@@ -1107,6 +1111,8 @@ const OSMetaClass *ensure_hid_metaclass()
         device->setProperty("DisplayIntegrated", kOSBooleanTrue);
         device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
     }
+    if (kind == kHidPogoMouse && pogoMode == 2)
+        device->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
     device->setProperty("PrimaryUsagePage", usage_page, 32);
     device->setProperty("PrimaryUsage", usage, 32);
     device->setProperty("Built-In", kOSBooleanTrue);
@@ -1413,8 +1419,22 @@ void pen_submit(int in_range, int tip, int barrel1, int barrel2,
     if (in_range) __atomic_add_fetch(&gPenFrames, 1u, __ATOMIC_RELAXED);
 }
 
+static void pogoMtSend(unsigned n=0, const int8_t *id=nullptr,
+                       const int32_t *x=nullptr, const int32_t *y=nullptr, unsigned btn=0)
+{
+    if (pogoMode != 2 || !gPogoMouseVtableReady || !gPogoMouseReport) return;
+    if (!n && !btn && !pogoLast.b[24] && !pogoLast.b[25]) return;
+    PogoFrame frame;
+    if (!pogoEncode(pogoLast,frame,n,id,x,y,btn))
+        frame=PogoFrame{};
+    if (submit_report(gPogoMouseDevice,gBuf->pogoMouseVtable,gPogoMouseReport,
+                      frame.b,sizeof(frame.b)) == kIOReturnSuccess)
+        pogoLast=frame;
+}
+
 void pogo_mouse_submit(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
 {
+    if (pogoMode == 2) { pogoMtSend(); return; }
     uint8_t report[TB710FU_HID_POGO_MOUSE_BYTES];
     if (!gPogoMouseReport || !gPogoMouseVtableReady || !gPogoMouseDevice) return;
     if (tb710fu_hid_pogo_mouse_report(buttons, dx, dy, wheel, report, sizeof(report)) == 0u) return;
@@ -2849,12 +2869,14 @@ void keys_start(void)
         }
     }
 
-    gPogoMouseDevice = create_hid_device("TB710FU Pogo Touchpad", 0x01u, 0x02u, 0x17EFu, 0x61BAu,
+    PE_parse_boot_argn("tb710fu-pogo-mt", &pogoMode, sizeof(pogoMode));
+    if (pogoMode > 2) pogoMode = 0;
+    gPogoMouseDevice = create_hid_device("TB710FU Pogo Touchpad", pogoMode == 2 ? 0x0du : 1u, pogoMode == 2 ? 5u : 2u, 0x17EFu, 0x61BAu,
                                          gBuf->pogoMouseVtable, kHidPogoMouse);
     if (gPogoMouseDevice) {
         if (start_hid_device(gPogoMouseDevice, "TB710FU Pogo Touchpad")) {
-            gPogoMouseReport = IOBufferMemoryDescriptor::withCapacity(TB710FU_HID_POGO_MOUSE_BYTES, kIODirectionNone);
-            TB710FU_LOG("pogo: touchpad HID mouse ready (%p)\n", (void *)gPogoMouseDevice);
+            gPogoMouseReport = IOBufferMemoryDescriptor::withCapacity(pogoMode == 2 ? sizeof(PogoFrame) : TB710FU_HID_POGO_MOUSE_BYTES, kIODirectionNone);
+            TB710FU_LOG("pogo: touchpad HID mode=%u device=%p\n", pogoMode, (void *)gPogoMouseDevice);
         } else {
             gPogoMouseDevice->release();
             gPogoMouseDevice = nullptr;
@@ -2936,6 +2958,7 @@ void keys_start(void)
 
             while (!gStop) {
                 if (!__atomic_load_n(&gPogoEnabled, __ATOMIC_ACQUIRE) || !gPogoState.mapped) {
+                    pogoMtSend();
                     IOSleep(100);
                     continue;
                 }
@@ -3038,6 +3061,7 @@ void keys_start(void)
                                             TB710FU_LOG("pogo: fnMode=%u\n", gPogoState.fnMode ? 1u : 0u);
                                         } else if (u == 0x0392u) {
                                             gPogoState.tpDisabled = !gPogoState.tpDisabled;
+                                            if (gPogoState.tpDisabled) pogoMtSend();
                                             TB710FU_LOG("pogo: touchpad disabled=%u\n", gPogoState.tpDisabled ? 1u : 0u);
                                         }
                                     }
@@ -3080,6 +3104,13 @@ void keys_start(void)
                                             else if (gPogoState.btnCommitted == 0u)
                                                 gPogoState.physClickIsRight = false;
                                         }
+                                        if (pogoMode && activeCount > pogoPeak) {
+                                            pogoPeak = activeCount;
+                                            TB710FU_LOG("pogo: max contacts=%u\n", pogoPeak);
+                                        }
+                                        if (pogoMode == 2) {
+                                            pogoMtSend(activeCount, actId, actX, actY, gPogoState.btnCommitted);
+                                        } else {
                                         uint8_t outButtons = gPogoState.btnCommitted;
                                         if (outButtons == 1u && gPogoState.physClickIsRight) outButtons = 2u;
                                         if (outButtons != 0u) {
@@ -3168,6 +3199,7 @@ void keys_start(void)
                                             gPogoState.prevTouchButtons = finalBtn;
                                             pogo_mouse_submit(finalBtn, dx, dy, wheel);
                                         }
+                                        }
                                     }
                                 }
                             }
@@ -3198,6 +3230,7 @@ void keys_start(void)
                 }
                 IOSleep(2);
             }
+            pogoMtSend();
             thread_terminate(current_thread());
         };
         if (kernel_thread_start(pogoEntry, nullptr, &gPogoThread) == KERN_SUCCESS) {
