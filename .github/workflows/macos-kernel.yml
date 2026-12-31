@@ -22,7 +22,7 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -70,7 +70,39 @@ jobs:
       - name: Install the official host tools
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          export HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          llvm20="$(brew --prefix llvm@20)"
+          "$llvm20/bin/llvm-objcopy" --version
+          test -x "$llvm20/bin/llvm-nm"
+          brew fetch --force-bottle lld@20
+          bottle="$(brew --cache --force-bottle lld@20)"
+          test -s "$bottle"
+          lld20="$(brew --prefix lld@20)"
+          if [ ! -x "$lld20/bin/ld.lld" ]; then
+            mkdir -p "$lld20"
+            tar -xzf "$bottle" --strip-components=2 -C "$lld20"
+            for exe in "$lld20/bin/lld" "$lld20"/lib/*.dylib; do
+              chmod u+w "$exe"
+              if [[ "$exe" == *.dylib ]]; then
+                install_name_tool -id "$exe" "$exe"
+              fi
+              for lib in $(otool -L "$exe" | awk '/@@HOMEBREW_/ {print $1}'); do
+                dest="$(echo "$lib" | sed "s|@@HOMEBREW_PREFIX@@|$(brew --prefix)|g;s|@@HOMEBREW_CELLAR@@|$(brew --cellar)|g")"
+                test -f "$dest"
+                install_name_tool -change "$lib" "$dest" "$exe"
+              done
+            done
+          fi
+          otool -L "$lld20/bin/lld" "$lld20/lib/liblldELF.dylib"
+          "$lld20/bin/ld.lld" --version
+          brew install mtools dtc
+          for tool in llvm lld; do
+            prefix="$(brew --prefix "$tool@20")"
+            target="$(brew --prefix "$tool")"
+            if [ ! -e "$target" ]; then ln -s "$prefix" "$target"; fi
+            echo "$prefix/bin" >> "$GITHUB_PATH"
+          done
+          "$(brew --prefix lld@20)/bin/ld.lld" --version
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
